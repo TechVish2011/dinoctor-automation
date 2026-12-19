@@ -185,11 +185,7 @@ function Get-DinoctorControls {
             }
         }
 
-        $patterns = @(
-            $element.GetSupportedPatterns() |
-                ForEach-Object { $_.ProgrammaticName -replace 'Identifiers\.Pattern$', '' } |
-                Sort-Object -Unique
-        )
+        $patterns = @(Get-DinoctorSupportedPatternNames -Element $element)
 
         [PSCustomObject]@{
             Name = [string]$current.Name
@@ -232,6 +228,207 @@ function Get-DinoctorElementValue {
     }
 
     $null
+}
+
+function Get-DinoctorSupportedPatternNames {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.Windows.Automation.AutomationElement]$Element
+    )
+
+    @(
+        $Element.GetSupportedPatterns() |
+            ForEach-Object { $_.ProgrammaticName -replace 'Identifiers\.Pattern$', '' } |
+            Sort-Object -Unique
+    )
+}
+
+function Test-DinoctorWorkflow {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object[]]$Steps
+    )
+
+    if ($Steps.Count -lt 1 -or $Steps.Count -gt 50) {
+        throw 'A workflow must contain between 1 and 50 steps.'
+    }
+
+    $checks = for ($index = 0; $index -lt $Steps.Count; $index++) {
+        $step = $Steps[$index]
+        if ([string]::IsNullOrWhiteSpace([string]$step.Name)) {
+            throw "Workflow step $($index + 1) is missing Name."
+        }
+
+        $action = [string]$step.Action
+        $neededPatterns = switch ($action) {
+            'Invoke' { @('InvokePattern') }
+            'SetValue' { @('ValuePattern', 'RangeValuePattern') }
+            'Toggle' { @('TogglePattern') }
+            'Select' { @('SelectionItemPattern') }
+            { $_ -in 'Expand', 'Collapse' } { @('ExpandCollapsePattern') }
+            default { throw "Workflow step $($index + 1) has unsupported action '$action'." }
+        }
+
+        if ($action -eq 'SetValue' -and $null -eq $step.Value) {
+            throw "Workflow step $($index + 1) requires Value."
+        }
+        if ($action -eq 'Toggle' -and [string]$step.State -notin @('On', 'Off')) {
+            throw "Workflow step $($index + 1) requires State 'On' or 'Off'."
+        }
+
+        $element = Get-DinoctorControlElement -Name ([string]$step.Name)
+        $patterns = @(Get-DinoctorSupportedPatternNames -Element $element)
+        $matched = @($patterns | Where-Object { $_ -in $neededPatterns })
+        if ($matched.Count -eq 0) {
+            throw "Workflow preflight failed at step $($index + 1) ('$($step.Name)'): '$action' requires $($neededPatterns -join ' or '); available: $($patterns -join ', '). No workflow steps were run."
+        }
+
+        [PSCustomObject]@{
+            Index = $index + 1
+            Action = $action
+            Name = [string]$element.Current.Name
+            Value = Get-DinoctorElementValue -Element $element
+            SupportedPatterns = $patterns
+            Ready = $true
+        }
+    }
+
+    $checks
+}
+
+function Invoke-DinoctorWorkflow {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Plan')]
+        [object]$Plan,
+        [Parameter(Mandatory, ParameterSetName = 'Path')]
+        [string]$Path,
+        [switch]$Apply
+    )
+
+    if ($PSCmdlet.ParameterSetName -eq 'Path') {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            throw "Workflow file not found: $Path"
+        }
+        $Plan = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    }
+
+    if ($null -eq $Plan.Steps) {
+        throw 'Workflow plan must contain a Steps array.'
+    }
+    $checks = @(Test-DinoctorWorkflow -Steps @($Plan.Steps))
+    $dryRun = -not $Apply -or $WhatIfPreference
+    $results = [System.Collections.Generic.List[object]]::new()
+
+    for ($index = 0; $index -lt @($Plan.Steps).Count; $index++) {
+        $step = @($Plan.Steps)[$index]
+        try {
+            $parameters = @{ Name = [string]$step.Name; WhatIf = $dryRun }
+            $result = switch ([string]$step.Action) {
+                'Invoke' { Invoke-DinoctorControl @parameters }
+                'SetValue' {
+                    $parameters.Value = [string]$step.Value
+                    Set-DinoctorControlValue @parameters
+                }
+                'Toggle' {
+                    $parameters.State = [string]$step.State
+                    Set-DinoctorControlToggle @parameters
+                }
+                'Select' { Select-DinoctorControl @parameters }
+                'Expand' { Set-DinoctorControlExpansion @parameters -State Expand }
+                'Collapse' { Set-DinoctorControlExpansion @parameters -State Collapse }
+            }
+
+            $results.Add([PSCustomObject]@{
+                Index = $index + 1
+                Action = [string]$step.Action
+                Name = [string]$step.Name
+                Result = if ($dryRun) { 'Preview only' } else { $result }
+            })
+        }
+        catch {
+            throw "Workflow '$($Plan.Name)' stopped at step $($index + 1) ('$($step.Name)'). Earlier applied steps are not rolled back. $($_.Exception.Message)"
+        }
+    }
+
+    [PSCustomObject]@{
+        Name = if ($Plan.Name) { [string]$Plan.Name } else { 'Unnamed workflow' }
+        Status = if ($dryRun) { 'Previewed' } else { 'Applied' }
+        Preflight = $checks
+        Steps = @($results)
+    }
+}
+
+function Get-DinoctorRecipes {
+    [CmdletBinding()]
+    param()
+
+    @(
+        [PSCustomObject]@{
+            Name = 'Open media library'
+            Description = 'Show the Media library panel; does not rearrange or change assets.'
+            Steps = @([PSCustomObject]@{ Action = 'Toggle'; Name = 'Media'; State = 'On' })
+            ChangesProjectData = $false
+        }
+        [PSCustomObject]@{
+            Name = 'Open lighting controls'
+            Description = 'Select the Light tool for the current shot; choose lighting settings in Dinoctor afterward.'
+            Steps = @([PSCustomObject]@{ Action = 'Toggle'; Name = 'Light'; State = 'On' })
+            ChangesProjectData = $false
+        }
+        [PSCustomObject]@{
+            Name = 'Prepare lighting and assets workspace'
+            Description = 'Show the Media library and select the Light tool. This does not move assets or change lighting values.'
+            Steps = @(
+                [PSCustomObject]@{ Action = 'Toggle'; Name = 'Media'; State = 'On' }
+                [PSCustomObject]@{ Action = 'Toggle'; Name = 'Light'; State = 'On' }
+            )
+            ChangesProjectData = $false
+        }
+        [PSCustomObject]@{
+            Name = 'Open transition controls'
+            Description = 'Select the Transition tool; configure the transition in Dinoctor afterward.'
+            Steps = @([PSCustomObject]@{ Action = 'Toggle'; Name = 'Transition'; State = 'On' })
+            ChangesProjectData = $false
+        }
+        [PSCustomObject]@{
+            Name = 'Open sound and script'
+            Description = 'Show the Sound and script workspace; does not add audio.'
+            Steps = @([PSCustomObject]@{ Action = 'Toggle'; Name = 'Sound and script'; State = 'On' })
+            ChangesProjectData = $false
+        }
+        [PSCustomObject]@{
+            Name = 'Open video add menu'
+            Description = 'Expand the Add a video menu; does not choose or import a file.'
+            Steps = @([PSCustomObject]@{ Action = 'Expand'; Name = 'Add a video' })
+            ChangesProjectData = $false
+        }
+        [PSCustomObject]@{
+            Name = 'Add blank shot'
+            Description = 'Add one shot to the current scene.'
+            Steps = @([PSCustomObject]@{ Action = 'Invoke'; Name = '+ Shot' })
+            ChangesProjectData = $true
+        }
+    )
+}
+
+function Invoke-DinoctorRecipe {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [switch]$Apply
+    )
+
+    $recipes = @(Get-DinoctorRecipes | Where-Object { $_.Name -ieq $Name })
+    if ($recipes.Count -ne 1) {
+        $available = (Get-DinoctorRecipes | ForEach-Object Name) -join '; '
+        throw "Unknown recipe '$Name'. Available recipes: $available"
+    }
+
+    Invoke-DinoctorWorkflow -Plan $recipes[0] -Apply:$Apply
 }
 
 function Invoke-DinoctorControl {
@@ -408,6 +605,10 @@ Export-ModuleMember -Function @(
     'Wait-DinoctorReady',
     'Wait-DinoctorIdle',
     'Get-DinoctorControls',
+    'Test-DinoctorWorkflow',
+    'Invoke-DinoctorWorkflow',
+    'Get-DinoctorRecipes',
+    'Invoke-DinoctorRecipe',
     'Invoke-DinoctorControl',
     'Set-DinoctorControlValue',
     'Set-DinoctorControlToggle',

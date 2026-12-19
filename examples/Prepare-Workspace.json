@@ -1,0 +1,7 @@
+{
+  "name": "Prepare my editing workspace",
+  "steps": [
+    { "action": "Toggle", "name": "Media", "state": "On" },
+    { "action": "Toggle", "name": "Light", "state": "On" }
+  ]
+}

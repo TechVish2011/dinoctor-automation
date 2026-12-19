@@ -56,6 +56,44 @@ checking that the matched name and action are correct. Ambiguous names, missing
 controls, unsupported patterns, read-only values and out-of-range numbers fail
 with an error instead of silently choosing a fallback.
 
+## Local workflows (no model/API calls)
+
+The module includes small local recipes and a JSON workflow runner. They execute
+locally through Windows UI Automation; the module makes no AI or Dinoctor cloud
+API calls. Each recipe defaults to preview-only and requires `-Apply` to run:
+
+```powershell
+Get-DinoctorRecipes | Format-Table Name, Description, ChangesProjectData -Wrap
+Invoke-DinoctorRecipe -Name 'Prepare lighting and assets workspace'
+Invoke-DinoctorRecipe -Name 'Open video add menu' -Apply
+```
+
+The lighting/assets recipe opens the Media panel and selects the Light tool. It
+does not reorder assets or choose lighting values. A multi-step JSON plan can
+combine supported operations:
+
+```json
+{
+  "name": "Prepare my editing workspace",
+  "steps": [
+    { "action": "Toggle", "name": "Media", "state": "On" },
+    { "action": "Toggle", "name": "Light", "state": "On" }
+  ]
+}
+```
+
+Preview first, then add `-Apply` after verifying the steps:
+
+```powershell
+Invoke-DinoctorWorkflow -Path .\examples\Prepare-Workspace.json
+Invoke-DinoctorWorkflow -Path .\examples\Prepare-Workspace.json -Apply
+```
+
+The runner preflights every step before acting. If an execution step later fails,
+earlier applied steps are not rolled back. Natural-language interpretation still
+costs agent usage if an agent is asked to create a plan; once a reusable recipe
+or plan exists, running it does not call an agent or consume AI credits.
+
 ## Examples
 
 Inspect Dinoctor and list likely editing controls:
@@ -87,8 +125,9 @@ confirmation prompts.
   controls can be inspected but not operated by this module.
 - A value shown visually in Dinoctor may not be exposed as an editable UIA value.
 - The module does not currently implement a dedicated timeline model, semantic
-  editing workflows, media import, speed changes, transitions, audio mixing,
-  video rendering, or export orchestration.
+  editing workflows, asset reordering, media import, speed changes, lighting
+  parameter adjustment, transition styling, audio mixing, video rendering, or
+  export orchestration. Recipes open the relevant areas only where stated.
 - A named action can only operate on the project/window surfaced by Windows UI
   Automation. Confirm the selected project before making edits.
 
